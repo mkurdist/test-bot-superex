@@ -34,6 +34,7 @@ group_tools.py
 
 import asyncio
 import html
+import io
 import logging
 import os
 import re
@@ -50,7 +51,8 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.filters.callback_data import CallbackData
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile, InputMediaPhoto
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 logger = logging.getLogger("group_tools")
 
@@ -596,33 +598,286 @@ async def _is_group_admin(bot: Bot, chat_id: int, user_id: int) -> bool:
     return result
 
 
+def _query_analytics_sync(chat_id: int, since_day: str, days: int) -> dict:
+    """آمار تجمیعی داشبورد؛ خروجی یکسان برای SQLite و Supabase."""
+    records = []
+    if _use_supabase():
+        url = f"{SUPABASE_URL}/rest/v1/msg_counts"
+        offset = 0
+        while True:
+            resp = requests.get(url, params={
+                "chat_id": f"eq.{chat_id}", "day": f"gte.{since_day}",
+                "select": "user_id,day,cnt", "order": "day.asc",
+                "limit": "1000", "offset": str(offset)},
+                headers=_supabase_headers(), timeout=(10, 30))
+            if resp.status_code >= 300:
+                raise RuntimeError(f"Supabase HTTP {resp.status_code}: {resp.text[:180]}")
+            page = resp.json()
+            records.extend(page)
+            if len(page) < 1000:
+                break
+            offset += 1000
+    else:
+        with _db_lock:
+            rows = _get_conn().execute(
+                "SELECT user_id, day, cnt FROM msg_counts WHERE chat_id=? AND day>=?",
+                (chat_id, since_day)).fetchall()
+        records = [{"user_id": r[0], "day": r[1], "cnt": r[2]} for r in rows]
+
+    user_totals, daily, = {}, {}
+    total = 0
+    for row in records:
+        uid, day, cnt = int(row["user_id"]), str(row["day"]), int(row["cnt"])
+        user_totals[uid] = user_totals.get(uid, 0) + cnt
+        daily[day] = daily.get(day, 0) + cnt
+        total += cnt
+
+    ids = list(user_totals)
+    user_info = {}
+    if ids:
+        if _use_supabase():
+            users_url = f"{SUPABASE_URL}/rest/v1/group_users"
+            for i in range(0, len(ids), 200):
+                batch = ids[i:i + 200]
+                resp = requests.get(users_url, params={
+                    "chat_id": f"eq.{chat_id}", "user_id": f"in.({','.join(map(str,batch))})",
+                    "select": "user_id,name,is_channel"}, headers=_supabase_headers(), timeout=(10, 20))
+                if resp.status_code < 300:
+                    for row in resp.json():
+                        user_info[int(row["user_id"])] = (row.get("name") or "کاربر", bool(row.get("is_channel")))
+        else:
+            with _db_lock:
+                rows = _get_conn().execute(
+                    f"SELECT user_id,name,is_channel FROM users WHERE chat_id=? AND user_id IN ({','.join('?' for _ in ids)})",
+                    [chat_id] + ids).fetchall()
+            user_info = {int(r[0]): (r[1] or "کاربر", bool(r[2])) for r in rows}
+
+    top = sorted(user_totals.items(), key=lambda x: (-x[1], x[0]))
+    return {"total": total, "active": len(user_totals), "daily": daily,
+            "top": [(uid, count, *user_info.get(uid, ("کاربر", False))) for uid, count in top]}
+
+
+# ----- رندر تصویر داشبورد آماری (RTL، مستقل از سرویس خارجی) -----
+_DASH_W, _DASH_H = 1200, 1600
+_DASH_BG = (10, 17, 35)
+_DASH_FONT_DIR = os.path.join(os.path.dirname(__file__), "assets", "fonts")
+_DASH_FONT_REG = os.path.join(_DASH_FONT_DIR, "NotoSansArabic-Regular.ttf")
+_DASH_FONT_BOLD = os.path.join(_DASH_FONT_DIR, "NotoSansArabic-Bold.ttf")
+
+
+def _dash_font(size: int, bold: bool = False):
+    path = _DASH_FONT_BOLD if bold else _DASH_FONT_REG
+    try:
+        return ImageFont.truetype(path, size=size, layout_engine=ImageFont.Layout.RAQM)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def _dash_text(draw, xy, text, size=28, fill=(235, 241, 255), bold=False, anchor="mm", direction="rtl"):
+    draw.text(xy, str(text), font=_dash_font(size, bold), fill=fill, anchor=anchor,
+              direction=direction, language="fa", stroke_width=0)
+
+
+def _dash_card(draw, box, fill=(22, 38, 67), outline=(43, 74, 120), radius=28):
+    draw.rounded_rectangle(box, radius=radius, fill=fill, outline=outline, width=2)
+
+
+def _render_stats_image(data: dict, days: int, page: int) -> bytes:
+    """ساخت کارت آماری PNG از داده‌ی واقعی دیتابیس؛ نمودارها تزئینی/ساختگی نیستند."""
+    W, H = _DASH_W, _DASH_H
+    im = Image.new("RGB", (W, H), _DASH_BG)
+    # پس‌زمینه‌ی گرادیانی سرمه‌ای
+    px = im.load()
+    for y in range(H):
+        t = y / max(1, H - 1)
+        c = (int(10 + 7*t), int(17 + 5*t), int(35 + 17*t))
+        for x in range(W):
+            glow = max(0, 1 - (((x-950)/520)**2 + ((y-110)/400)**2)) * 13
+            px[x, y] = (min(255, int(c[0]+glow)), min(255, int(c[1]+glow)), min(255, int(c[2]+glow)))
+    draw = ImageDraw.Draw(im)
+
+    # خطوط تزئینی هدر
+    draw.arc((40, 35, 560, 420), 195, 335, fill=(36, 83, 171), width=4)
+    draw.arc((750, -80, 1240, 430), 20, 160, fill=(48, 69, 190), width=4)
+    now = _now_tehran()
+    jy, jm, jd = gregorian_to_jalali(now.year, now.month, now.day)
+    date_label = f"{jd:02d} {_FA_MONTHS[jm-1]} {jy}"
+    period = "امروز" if days == 1 else f"{fa_digits(days)} روز اخیر"
+    _dash_text(draw, (W//2, 75), "گزارش مدیریتی سوپراکس", 22, (122, 160, 255), True)
+    _dash_text(draw, (W//2, 150), "مرکز تحلیل فعالیت گروه", 54, (248, 250, 255), True)
+    _dash_text(draw, (W//2, 215), f"گزارش جامع آمار اعضای گروه  ـ  {period}", 27, (183, 199, 230))
+    _dash_text(draw, (W//2, 270), f"{date_label}  ـ  بروزرسانی {fa_digits(now.strftime('%H:%M:%S'))}", 21, (130, 153, 194))
+
+    total, active = int(data.get("total", 0)), int(data.get("active", 0))
+    avg = round(total / max(days, 1))
+    per_member = round(total / active, 1) if active else 0
+    cards = [
+        ("مجموع پیام‌ها", fa_digits(f"{total:,}"), (29, 119, 239), "✉"),
+        ("اعضای فعال", fa_digits(f"{active:,}"), (12, 174, 218), "●"),
+        ("میانگین روزانه", fa_digits(f"{avg:,}"), (105, 117, 255), "▦"),
+        ("پیام هر عضو فعال", fa_digits(per_member), (154, 91, 246), "◆"),
+    ]
+    gap, left, top = 18, 38, 330
+    cw = (W - 2*left - 3*gap)//4
+    for i, (label, value, accent, symbol) in enumerate(cards):
+        x1 = left + i*(cw+gap); x2=x1+cw
+        _dash_card(draw, (x1, top, x2, top+205), (20, 39, 70), tuple(max(0, c-65) for c in accent))
+        draw.rounded_rectangle((x1+18, top+18, x2-18, top+25), radius=4, fill=accent)
+        _dash_text(draw, ((x1+x2)//2, top+70), label, 25, (190, 207, 238), True)
+        _dash_text(draw, ((x1+x2)//2, top+137), value, 47, (248, 250, 255), True, direction="rtl")
+        draw.ellipse((x1+cw//2-5, top+174, x1+cw//2+5, top+184), fill=accent)
+
+    # نمودار روزانه و رتبه‌بندی
+    chart_box = (38, 575, 730, 1170)
+    rank_box = (750, 575, 1162, 1170)
+    _dash_card(draw, chart_box, (17, 29, 55), (47, 67, 112), 30)
+    _dash_card(draw, rank_box, (17, 29, 55), (47, 67, 112), 30)
+    _dash_text(draw, (384, 630), "نمودار فعالیت روزانه", 31, (240, 245, 255), True)
+    _dash_text(draw, (956, 630), "برترین اعضای گروه", 29, (240, 245, 255), True)
+
+    daily = data.get("daily", {})
+    chart_days = min(7, max(1, days))
+    day_points=[]
+    for offset in range(chart_days-1, -1, -1):
+        d=(now-timedelta(days=offset)).strftime("%Y-%m-%d")
+        day_points.append((d, int(daily.get(d, 0))))
+    maxv=max((v for _,v in day_points), default=0)
+    base_y, chart_top = 1050, 720
+    n=len(day_points); slot=(620-40)//n
+    for i,(day_key,value) in enumerate(day_points):
+        x=75+i*slot+slot//2
+        bh=int((value/maxv)*(chart_top and 250)) if maxv else 0
+        y=base_y-bh
+        draw.rounded_rectangle((x-25,y,x+25,base_y), radius=13, fill=(55, 111, 247))
+        draw.rounded_rectangle((x-25,y,x+25,min(base_y,y+max(8,bh//3))), radius=13, fill=(48, 177, 248))
+        _dash_text(draw,(x,y-28),fa_digits(f"{value:,}"),18,(228,237,255),True)
+        try:
+            yy,mm,dd=map(int,day_key.split("-")); _,jm2,jd2=gregorian_to_jalali(yy,mm,dd)
+            label=f"{jd2:02d}/{jm2:02d}"
+        except Exception: label="—"
+        _dash_text(draw,(x,1090),fa_digits(label),17,(164,181,215))
+    _dash_text(draw,(384,1135),"مبنای نمودار: داده‌های ثبت‌شده در دیتابیس",16,(126,148,190))
+
+    top_rows=data.get("top",[])
+    page_size=5; start=page*page_size; page_rows=top_rows[start:start+page_size]
+    max_count=max((int(r[1]) for r in top_rows),default=1)
+    medals=["🥇","🥈","🥉"]
+    for j,row in enumerate(page_rows):
+        uid,count,name,is_channel=row
+        y=720+j*83
+        rank=start+j+1
+        medal_color = (246, 190, 65) if rank == 1 else ((180, 195, 220) if rank == 2 else ((196, 126, 91) if rank == 3 else (135, 158, 198)))
+        draw.ellipse((770, y-18, 810, y+22), fill=medal_color)
+        _dash_text(draw,(790,y+1),fa_digits(rank),19,(18,27,48),True)
+        safe=(name or "کاربر").strip()[:18]
+        # اسم و تعداد پیام در دو ردیف تا در نام‌های بلند هم خوانا بماند
+        _dash_text(draw,(965,y-10),safe,22,(232,240,255),True)
+        _dash_text(draw,(965,y+22),f"{fa_digits(f'{int(count):,}')} پیام",18,(158,181,220))
+        bx1,bx2=810,1125; by=y+48
+        draw.rounded_rectangle((bx1,by,bx2,by+10),radius=5,fill=(38,49,75))
+        fillw=max(5,int((int(count)/max_count)*(bx2-bx1)))
+        draw.rounded_rectangle((bx1,by,bx1+fillw,by+10),radius=5,fill=(111,76,244) if rank==1 else (35,151,232))
+    if not page_rows:
+        _dash_text(draw,(956,830),"هنوز داده‌ای ثبت نشده است",22,(167,185,219))
+    pages=max(1,(len(top_rows)+page_size-1)//page_size)
+    _dash_text(draw,(956,1125),f"صفحه {fa_digits(page+1)} از {fa_digits(pages)}  ـ  {fa_digits(active)} عضو فعال",17,(126,148,190))
+
+    # نوار جمع‌بندی پایین
+    peak_day, peak_count = max(daily.items(), key=lambda x:x[1]) if daily else (None,0)
+    if peak_day:
+        py,pm,pd=map(int,peak_day.split("-")); _,pm2,pd2=gregorian_to_jalali(py,pm,pd)
+        peak_label=f"{pd2:02d} {_FA_MONTHS[pm2-1]}"
+    else: peak_label="—"
+    _dash_card(draw,(38,1205,1162,1310),(23,44,86),(46,87,172),25)
+    _dash_text(draw,(600,1248),f"پرترافیک‌ترین روز: {peak_label}  ـ  {fa_digits(f'{peak_count:,}')} پیام",27,(223,235,255),True)
+    _dash_text(draw,(600,1284),"آمار بر اساس پیام‌هایی است که ربات از زمان فعال بودن ثبت کرده است",17,(139,164,207))
+    # Footer
+    draw.line((55,1360,1145,1360),fill=(43,62,102),width=2)
+    _dash_text(draw,(600,1410),"گزارش زنده گروه  ـ  ربات سوپراکس",20,(111,145,221),True)
+    _dash_text(draw,(600,1460),"گزارش با هر بار انتخاب بازه یا بروزرسانی دوباره از دیتابیس خوانده می‌شود",17,(117,139,180))
+
+    out=io.BytesIO()
+    im.save(out,format="PNG",optimize=True)
+    return out.getvalue()
+
+
+def _dashboard_keyboard(chat_id: int, days: int, page: int, total_members: int) -> InlineKeyboardMarkup:
+    periods = [(1, "امروز"), (7, "۷ روز"), (30, "۳۰ روز")]
+    row = [InlineKeyboardButton(text=(f"✓ {label}" if d == days else label), callback_data=f"gstats:{chat_id}:{d}:0") for d, label in periods]
+    max_page = max(0, (total_members - 1) // 5)
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="‹ قبلی", callback_data=f"gstats:{chat_id}:{days}:{page-1}"))
+    nav.append(InlineKeyboardButton(text="↻ بروزرسانی", callback_data=f"gstats:{chat_id}:{days}:{page}"))
+    if page < max_page:
+        nav.append(InlineKeyboardButton(text="بعدی ›", callback_data=f"gstats:{chat_id}:{days}:{page+1}"))
+    return InlineKeyboardMarkup(inline_keyboard=[row, nav])
+
+
+async def _show_dashboard(message: types.Message, chat_id: int, days: int, page: int, edit: bool = False):
+    # ابتدا بافر ۱۰ ثانیه‌ای را flush می‌کنیم تا تصویر تا حد ممکن تازه باشد.
+    await flush_buffers()
+    since = (_now_tehran() - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    data = await asyncio.to_thread(_query_analytics_sync, chat_id, since, days)
+    page_size=5
+    max_page=max(0,(len(data.get("top",[]))-1)//page_size)
+    page=min(max(0,page),max_page)
+    image_bytes=await asyncio.to_thread(_render_stats_image,data,days,page)
+    photo=BufferedInputFile(image_bytes,filename="group-analytics.png")
+    markup=_dashboard_keyboard(chat_id,days,page,data["active"])
+    if edit:
+        media=InputMediaPhoto(media=photo)
+        await message.edit_media(media=media,reply_markup=markup)
+    else:
+        await message.answer_photo(photo=photo,reply_markup=markup)
+
+
 @group_router.message(Command("stats"))
 @group_router.message(F.text.regexp(r"^(آمار|امار)\s*(\d+)?$"))
 async def handle_stats_command(message: types.Message):
     chat = message.chat
     if chat.type not in ("group", "supergroup") or not _chat_allowed(chat.id):
         return
-    # ادمین ناشناس (sender_chat == خود گروه) یا ادمین عادی
     is_admin = (message.sender_chat is not None and message.sender_chat.id == chat.id) or (
-        message.from_user is not None and await _is_group_admin(message.bot, chat.id, message.from_user.id)
-    )
+        message.from_user is not None and await _is_group_admin(message.bot, chat.id, message.from_user.id))
     if not is_admin:
-        return  # Silent
-        
+        return
     days = STATS_WINDOW_DAYS
     if message.text:
-        text_clean = message.text.strip()
-        if text_clean.startswith("/stats"):
-            parts = text_clean.split()
-            if len(parts) > 1 and parts[1].isdigit():
-                days = int(parts[1])
+        raw = message.text.strip()
+        if raw.startswith("/stats"):
+            parts = raw.split()
+            if len(parts) > 1 and parts[1].isdigit(): days = int(parts[1])
         else:
-            match = re.match(r"^(?:آمار|امار)\s*(\d+)?$", text_clean)
-            if match and match.group(1):
-                days = int(match.group(1))
+            match = re.match(r"^(?:آمار|امار)\s*(\d+)?$", raw)
+            if match and match.group(1): days = int(match.group(1))
+    days = min(365, max(1, days))
+    try:
+        await _show_dashboard(message, chat.id, days, 0)
+    except Exception as e:
+        logger.exception("[group_tools] dashboard failed")
+        await message.answer("⚠️ دریافت آمار با خطا مواجه شد. کمی بعد دوباره تلاش کنید.")
 
-    await _deliver_stats(
-        lambda t: message.answer(t, parse_mode="HTML", disable_web_page_preview=True), chat.id, days)
+
+@group_router.callback_query(F.data.regexp(r"^gstats:-?\d+:\d+:\d+$"))
+async def handle_stats_navigation(query: types.CallbackQuery):
+    try:
+        _, chat_raw, days_raw, page_raw = query.data.split(":")
+        chat_id, days, page = int(chat_raw), int(days_raw), int(page_raw)
+        if query.message is None or query.message.chat.id != chat_id or query.message.chat.type not in ("group", "supergroup"):
+            await query.answer("این گزارش دیگر معتبر نیست.", show_alert=True)
+            return
+        if not _chat_allowed(chat_id) or not await _is_group_admin(query.bot, chat_id, query.from_user.id):
+            await query.answer("فقط مدیران گروه به این گزارش دسترسی دارند.", show_alert=True)
+            return
+        await query.answer("در حال بروزرسانی…")
+        await _show_dashboard(query.message, chat_id, min(365, max(1, days)), max(0, page), edit=True)
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e).lower():
+            logger.warning("[group_tools] stats navigation: %s", e)
+    except Exception:
+        logger.exception("[group_tools] stats navigation failed")
+        await query.answer("بروزرسانی ناموفق بود.", show_alert=True)
 
 
 @group_router.message(Command("emojitest"))
@@ -675,9 +930,11 @@ async def _maybe_auto_post(bot: Bot) -> None:
         if not _chat_allowed(chat_id):
             continue
         try:
-            await _deliver_stats(
-                lambda t, c=chat_id: bot.send_message(c, t, parse_mode="HTML", disable_web_page_preview=True),
-                chat_id, STATS_WINDOW_DAYS)
+            # ارسال خودکار نیز همان کارت تصویری را منتشر می‌کند.
+            class _AutoMessage:
+                async def answer_photo(self, photo, reply_markup=None):
+                    return await bot.send_photo(chat_id, photo=photo, reply_markup=reply_markup)
+            await _show_dashboard(_AutoMessage(), chat_id, STATS_WINDOW_DAYS, 0)
         except Exception as e:
             logger.warning(f"[group_tools] auto-post to {chat_id} failed: {e}")
 
